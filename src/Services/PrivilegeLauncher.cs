@@ -111,14 +111,18 @@ public sealed class PrivilegeLauncher : IDisposable
 
             StartTailing();
 
-            // Wait for evidence that the child actually came up: the host script writes
-            // its PID, and the port starts listening. Neither alone is sufficient --
-            // the PID can appear and the process still die on startup.
+            // 这里只等两件事之一：拿到 PID（停止时要用），或端口就绪。
+            // 端口就绪的完整等待交给 WatchPrivileged（它有 120s 宽限期）。
+            //
+            // 原先上限 30s，而 DSH 实测要 46s（插件多时更久），于是在马上成功之前
+            // 先打了一条 [错误] 级假警告（2026-11-26 22:21:34 实例：34s 报警，
+            // 46s 就绪）。放宽到 90s，并且一旦拿到 PID 就提前返回，不再空等。
             var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < 30000)
+            while (sw.ElapsedMilliseconds < 90000)
             {
                 await Task.Delay(400);
                 if (TryReadPid(out int pid)) ChildPid = pid;
+
                 if (IsPortListening(port))
                 {
                     Log($"[系统] DSH 已以「{label}」身份启动" + (ChildPid.HasValue ? $" (PID: {ChildPid})" : "") + "。", false);
@@ -126,9 +130,17 @@ public sealed class PrivilegeLauncher : IDisposable
                         Log("[提示] 停止该实例同样需要提权，届时会再弹一次 UAC。", false);
                     return true;
                 }
+
+                // 进程已经起来了、只是还在 bind —— 本方法的目的（拿到 PID）已达成
+                if (ChildPid.HasValue && sw.ElapsedMilliseconds >= 15000)
+                {
+                    Log($"[系统] DSH 进程已启动 (PID: {ChildPid})，端口 {port} 尚在绑定，监测会继续等待就绪。", false);
+                    return true;
+                }
             }
 
-            Log($"[警告] 30 秒内未检测到端口 {port} 监听。上方日志与 {_logErr} 可查看原因。", true);
+            Log($"[警告] 90 秒内既没拿到进程 PID，也没等到端口 {port} 监听。"
+                + $"上方日志与 {_logErr} 可查看原因。", true);
             // Not fatal: the tailer keeps running so the user can still see why.
             return ChildPid.HasValue;
         }
